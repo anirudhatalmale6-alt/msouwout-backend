@@ -1407,6 +1407,21 @@ router.post('/internal/console/:id/edit', internalKey, async (req, res) => {
    record and preserve an audit entry"). Removes ONE record a test created by mistake - and only if EVERYTHING
    matches: same id + phone + full name, still pending, no photo, no Ajan, never on a ride, created < 7 days ago.
    The permanent admin_audit table keeps who/what/why (driver_events go with the row). */
+/* 7 Nov 2026 (Jeffery, drivers at the training: "Twòp esè. Tann 10 minit"): a driver who forgot his PIN locked
+   himself out and NOBODY could help - driverAuth.adminReset existed but no console called it. Jennifer's console
+   (her console code, checked on haitibiznis-api) now clears it: he chooses a new PIN on his next sign-in.
+   ⛔ Never sets a PIN for him (a PIN somebody else chose is a PIN somebody else knows). */
+router.post('/internal/console/:id/pin-reset', internalKey, async (req, res) => {
+  const who = by(req);
+  if (!who) return res.status(400).json({ error: 'name_required' });
+  if (!STATUS_ID_RE.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
+  try {
+    const out = await driverAuth.adminReset(req.params.id);
+    if (out.error) return res.status(out.code || 400).json({ error: out.error });
+    console.log('[CONSOLE] driver ' + req.params.id + ' PIN cleared by ' + who);
+    res.json({ ok: true, driver: out.driver });
+  } catch (e) { res.status(400).json({ error: 'pin_reset_failed' }); }
+});
 router.post('/internal/console/:id/remove-test-record', internalKey, async (req, res) => {
   const b = req.body || {}, who = String(b.by || '').trim().slice(0, 60), why = String(b.reason || '').trim().slice(0, 120);
   if (!who || !why || !b.phone || !b.full_name) return res.status(400).json({ error: 'by_reason_phone_name_required' });
