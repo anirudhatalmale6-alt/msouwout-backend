@@ -650,7 +650,6 @@ router.post('/history', async (req, res) => {
     const result = await pool.query(`
       SELECT id, customer_name, ride_type, status, price, payment_method,
              tracking_code, created_at, completed_at, started_at,
-             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
              distance_km, duration_min
       FROM ride_requests
       WHERE customer_phone = $1 OR customer_phone = $2
@@ -1190,7 +1189,9 @@ router.get('/available', async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT r.id, r.tracking_code, r.customer_name, r.customer_phone,
+      /* 3 Dec 2026: the open board is readable without a login - no passenger phone and no tracking code on it
+         (the driver gets the phone once HE has accepted, from /driver/:id/active). */
+      `SELECT r.id, r.customer_name,
               r.pickup_address, r.dropoff_address, r.pickup_lat, r.pickup_lng,
               r.dropoff_lat, r.dropoff_lng, r.ride_type, r.distance_km, r.duration_min,
               r.price, r.driver_earning, r.total_with_protection, r.payment_method,
@@ -1233,7 +1234,9 @@ router.get('/driver/:driverId/active', async (req, res) => {
        ORDER BY r.updated_at DESC LIMIT 1`,
       [req.params.driverId]
     );
-    res.json({ ride: result.rows[0] || null });
+    const activeRow = result.rows[0] || null;
+    if (activeRow) { delete activeRow.ride_pin; delete activeRow.owner_token; }   // 3 Dec 2026: the driver must ask the passenger for the PIN
+    res.json({ ride: activeRow });
   } catch (err) {
     console.error('Driver active ride error:', err);
     res.status(500).json({ error: 'Erè sèvè' });
@@ -2495,8 +2498,10 @@ router.get('/:id/track', async (req, res) => {
     // Include delegation info
     if (ride.is_delegated) {
       trackResponse.is_delegated = true;
-      trackResponse.orderer = { name: ride.orderer_name, phone: ride.orderer_phone };
-      trackResponse.passenger = { name: ride.passenger_name, phone: ride.passenger_phone };
+      if (isOwner) {   // 3 Dec 2026: names + phones only to whoever booked it, not to anyone holding the link
+        trackResponse.orderer = { name: ride.orderer_name, phone: ride.orderer_phone };
+        trackResponse.passenger = { name: ride.passenger_name, phone: ride.passenger_phone };
+      }
       trackResponse.share_link = `${req.protocol}://${req.get('host')}/api/rides/${ride.tracking_code}/track`;
     }
 

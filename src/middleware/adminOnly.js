@@ -65,6 +65,14 @@ const ADMIN_ONLY = [
      and the driver's active ride must all stay open - the apps carry no
      credential and would break instantly. */
   ['GET', /^\/api\/rides\/?$/],
+  /* 🛑 3 Dec 2026 (Jeffery "OK LOCK"): these handed out drivers' and passengers' names, phone numbers and
+     exact GPS positions to anyone. The site never calls them - they are admin tools. */
+  ['GET', /^\/api\/safety\/nearby-drivers\/?$/],
+  ['GET', /^\/api\/safety\/alerts\/?$/],
+  ['GET', /^\/api\/safety\/ride-status\/[^/]+\/?$/],
+  ['POST', /^\/api\/safety\/alerts\/[^/]+\/respond\/?$/],
+  ['GET', /^\/api\/trips\/?$/],
+  ['GET', /^\/api\/medical\/(accidents|claims)\/?$/],
   /* Writing off money owed to a passenger. It moves nothing, but it is the
      record that says she was paid back - so it must not be something a
      passenger can set on her own ride. */

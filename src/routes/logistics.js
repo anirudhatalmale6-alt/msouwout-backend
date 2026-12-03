@@ -246,6 +246,9 @@ router.get('/loads', async (req, res) => {
     q += ' ORDER BY fl.created_at DESC';
     if (limit) { params.push(parseInt(limit)); q += ` LIMIT $${params.length}`; }
     const result = await pool.query(q, params);
+    /* 3 Dec 2026: a public list must never carry the pickup/delivery PINs (anyone could confirm a delivery);
+       the shipper gets them once, in the answer to his own POST. */
+    result.rows.forEach(function (r) { delete r.pickup_pin; delete r.delivery_pin; delete r.pickup_verification_code; delete r.delivery_verification_code; });
     res.json({ loads: result.rows, total: result.rows.length });
   } catch (err) {
     res.status(500).json({ error: 'Erè sèvè' });
