@@ -535,6 +535,39 @@ async function startPayment({ subject_type, subject_id, amount, method, payer_ph
   return { ok: true, payment: upd.rows[0] };
 }
 
+/* ═══ 7 Dec 2026 - Jennifer's ride MW-CJ7YVWU: "the moncash payment wont go through" ═══
+   A MonCash attempt that was never finished left the RIDE at payment_status 'pending' for good: the
+   payment row went to 'expired' after 30 min, but nothing told the ride, so the tracking page kept
+   saying "N ap tcheke peman an… Pa peye yon dezyèm fwa" with no button - she could not try again.
+   Now the ride is handed back ('unpaid' -> the page offers MonCash/NatCash again):
+     - when its attempt ends 'expired' or 'failed', and
+     - as soon as MonCash's own link is dead: the gateway's MonCash token lives 10 minutes, so once
+       SolutionIP still answers "not paid" 12 minutes after the link was made, that link can no longer
+       be paid. The attempt itself is still checked to the end; if it ever does go through, it is
+       applied as before.
+   Only the ride whose CURRENT attempt is this one is touched (payment_id), never a newer attempt. */
+const LINK_DEAD_MIN = 12;
+async function releaseRide(payment, why) {
+  if (!payment || payment.subject_type !== 'ride' || !payment.subject_id) return 0;
+  const r = await pool.query(
+    `UPDATE ride_requests SET payment_status='unpaid', updated_at=NOW()
+      WHERE id::text=$1 AND payment_status='pending' AND payment_id::text=$2`,
+    [String(payment.subject_id), String(payment.id)]);
+  if (r.rowCount) console.log('[PAYMENT] ' + payment.reference_id + ' not completed (' + why + ') - ride handed back so the passenger can pay again');
+  return r.rowCount;
+}
+/* rides stuck on an attempt that already ended (e.g. before this fix) */
+async function healStuckRides() {
+  const r = await pool.query(
+    `UPDATE ride_requests r SET payment_status='unpaid', updated_at=NOW()
+       FROM payments p
+      WHERE r.payment_status='pending' AND r.payment_id::text = p.id::text
+        AND p.status IN ('expired','failed')
+      RETURNING r.tracking_code`);
+  if (r.rowCount) console.log('[PAYMENT] handed back ' + r.rowCount + ' ride(s) stuck on an ended attempt: ' + r.rows.map(x => x.tracking_code).join(', '));
+  return r.rowCount;
+}
+
 /**
  * Ask the provider about one payment and record the answer.
  * This is the ONLY function that may set a payment to 'paid'.
@@ -568,6 +601,7 @@ async function checkPayment(payment) {
          WHERE id=$1 RETURNING *`,
       [payment.id, attempts, status, JSON.stringify(res.raw || { error: res.error })]
     );
+    if (status === 'expired') await releaseRide(out.rows[0], 'expired');
     return { ok: true, payment: out.rows[0], changed: status !== payment.status };
   }
 
@@ -618,6 +652,11 @@ async function checkPayment(payment) {
        WHERE id=$1 RETURNING *`,
     [payment.id, attempts, status, JSON.stringify(res.raw || {})]
   );
+  if (status === 'expired') await releaseRide(out.rows[0], 'expired');
+  else if (payment.provider === 'solutionip' && payment.created_at &&
+           Date.now() - new Date(payment.created_at).getTime() > LINK_DEAD_MIN * 60000) {
+    await releaseRide(out.rows[0], 'MonCash link dead after ' + LINK_DEAD_MIN + ' min');
+  }
   return { ok: true, payment: out.rows[0], changed: status !== payment.status };
 }
 
@@ -767,8 +806,11 @@ function startPoller({ everyMs } = {}) {
   if (timer) return timer;
   const interval = everyMs || POLL_EVERY_MS;
 
+  /* once at start (rides already stuck), then on every tick */
+  healStuckRides().catch((e) => console.error('heal stuck rides failed:', e.message));
   timer = setInterval(async () => {
     try {
+      await healStuckRides().catch((e) => console.error('heal stuck rides failed:', e.message));
       const due = await pool.query(
         `SELECT * FROM payments
           WHERE status='pending' AND attempts < $1
@@ -796,7 +838,7 @@ module.exports = {
   startPayment, checkPayment, getPayment, paymentsForSubject, recentPayments,
   availableMethods, allMethods, providerForMethod, newReference,
   providerConfig, setProviderConfig, invalidateProviderConfig,
-  startPoller, stopPoller,
+  startPoller, stopPoller, healStuckRides, releaseRide,
   /* Exported so the ledger hook inside it can be exercised directly. It is the
      single point where a ride becomes paid, and the ordering it now guards -
      payment landing after completion - is not reachable any other way without
