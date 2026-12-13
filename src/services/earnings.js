@@ -107,15 +107,34 @@ function splitFor(ride) {
      normally comes out of the platform's cut rather than the driver's pocket.
      That is a business decision, not a technical one, so it is written down
      loudly and confirmed with Jeffery BEFORE any partner is given a rate. */
+  /* Dec 2026 (Jeffery): the partner's 3% is of MsouWout's ACTUAL commission
+     - platform_fee is already AFTER any first-ride discount - and is kept to
+     the cent (amount_exact); `amount` stays the rounded gourde the older
+     screens read. Two partners can earn on one ride: the driver's (who
+     recruited him) and the passenger's (whose QR/code she used). */
+  const key = (p) => { const d = String(p || '').replace(/\D/g, ''); return d.length >= 8 ? d.slice(-8) : ''; };
+  const selfRide = !!key(ride.customer_phone) && key(ride.customer_phone) === key(ride.driver_phone);
+  const base = (Number(ride.platform_fee) || 0);
   const pct = Number(ride.referral_pct) || 0;
-  if (pct > 0 && ride.referral_partner) {
-    const base = (Number(ride.platform_fee) || 0);
-    rows.push({ type: 'referral',
-                amount: Math.round(base * pct / 100),
+  /* A new-style partner (attribution_months set) earns for that long after
+     the driver signed up; the original partners keep no limit, as agreed. */
+  const inWindow = !ride.referral_months || !ride.completed_at ||
+    new Date(ride.completed_at) <= new Date(new Date(ride.referral_since || ride.driver_created_at || ride.completed_at).getTime() + ride.referral_months * 30.4375 * 86400000);
+  if (pct > 0 && ride.referral_partner && inWindow && !selfRide) {
+    const exact = Math.round(base * pct) / 100;
+    rows.push({ type: 'referral', amount: Math.round(exact), exact,
                 recipient_id: ride.referral_partner,
-                phone: ride.referral_phone || null });
+                phone: ride.referral_payout || ride.referral_phone || null });
   }
-  return rows.filter(r => r.amount > 0);
+  const ppct = Number(ride.pax_pct) || 0;
+  const partnerOwnPhone = [ride.pax_contact, ride.pax_payout].map(key).filter(Boolean).includes(key(ride.customer_phone));
+  if (ppct > 0 && ride.passenger_partner && !selfRide && !partnerOwnPhone) {
+    const exact = Math.round(base * ppct) / 100;
+    rows.push({ type: 'referral_passenger', amount: Math.round(exact), exact,
+                recipient_id: ride.passenger_partner,
+                phone: ride.pax_payout || ride.pax_contact || null });
+  }
+  return rows.filter(r => r.amount > 0 || (r.exact || 0) > 0);
 }
 
 const RIDE_SELECT = `
@@ -137,11 +156,17 @@ const RIDE_SELECT = `
          (SELECT COUNT(*) FROM ride_extra_passengers x
            WHERE x.ride_id = r.id AND x.coverage_active = true)::int AS extra_pax,
          d.phone AS driver_phone, d.referral_partner,
-         p.commission_pct AS referral_pct, p.contact_phone AS referral_phone
+         p.commission_pct AS referral_pct, p.contact_phone AS referral_phone,
+         p.payout_phone AS referral_payout, p.attribution_months AS referral_months,
+         d.referral_partner_at AS referral_since, d.created_at AS driver_created_at,
+         r.customer_phone, r.passenger_partner, r.discount_amount,
+         pp.commission_pct AS pax_pct, pp.contact_phone AS pax_contact, pp.payout_phone AS pax_payout
     FROM ride_requests r
     LEFT JOIN drivers d ON r.driver_id = d.id
     LEFT JOIN referral_partners p
            ON p.code = d.referral_partner AND p.is_active = true
+    LEFT JOIN referral_partners pp
+           ON pp.code = r.passenger_partner AND pp.is_active = true
 `;
 
 /* Record the entitlements for ONE ride. Safe to call as often as you like. */
@@ -154,12 +179,12 @@ async function recordForRide(rideId) {
     const ins = await pool.query(
       `INSERT INTO ride_earnings
          (ride_id, tracking_code, recipient_type, recipient_id, recipient_phone,
-          amount, currency, status, earned_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'HTG','pending',COALESCE($7, NOW()))
+          amount, currency, status, earned_at, amount_exact)
+       VALUES ($1,$2,$3,$4,$5,$6,'HTG','pending',COALESCE($7, NOW()),$8)
        ON CONFLICT (ride_id, recipient_type) DO NOTHING
        RETURNING id`,
       [ride.id, ride.tracking_code, row.type, row.recipient_id, row.phone,
-       row.amount, ride.completed_at]);
+       row.amount, ride.completed_at, row.exact != null ? row.exact : row.amount]);
     recorded += ins.rows.length;
   }
   return { recorded, ride: ride.tracking_code };

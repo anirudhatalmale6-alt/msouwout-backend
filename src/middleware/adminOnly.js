@@ -137,6 +137,11 @@ const ADMIN_ONLY = [
   // The fare table for the whole country.
   ['PUT', /^\/api\/pricing\/?$/],
   ['POST', /^\/api\/pricing\/reset$/],
+  /* 4 Dec 2026: who changed which fare, when. Operations record. */
+  ['GET', /^\/api\/pricing\/history\/?$/],
+  /* Dec 2026: partner statistics carry MsouWout's revenue and commission totals - not the public's.
+     Partners now each have their own private dashboard (routes/partners.js). */
+  ['GET', /^\/api\/drivers\/(partner-stats|partner-drivers)\/?$/],
 
   // Trip review
   ['PATCH', /^\/api\/trips\/[^/]+\/(approve|reject)$/],

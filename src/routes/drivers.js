@@ -122,13 +122,20 @@ router.post('/', async (req, res) => {
 
     const yearInt = parseInt(vehicle_year, 10);
     const expiry = (oavct_expiry && /^\d{4}-\d{2}-\d{2}$/.test(oavct_expiry)) ? oavct_expiry : null;
+    /* Dec 2026: the partner who brought him (a car wash, a radio...). From the QR link (?partner=) as
+       before, or a partner code typed in the code box. The date starts the partner's 12 months. */
+    let partnerCode = referral_partner ? String(referral_partner).trim().slice(0, 50) : null;
+    for (const hint of [typedCode, req.body && req.body.partner_hint]) {
+      if (partnerCode || !hint) continue;
+      try { const pp = await require('../services/partners').getPartner(hint); if (pp && pp.is_active) partnerCode = pp.code; } catch (e) {}
+    }
 
     const result = await pool.query(`
       INSERT INTO drivers (full_name, phone, email, whatsapp, city, vehicle_type, license_plate,
                           license_number, vehicle_make, vehicle_model, vehicle_color,
                           oavct_number, oavct_expiry, preferred_zones, preferred_service,
-                          referral_partner, referral_code, syndicate, vehicle_year, status, referral_typed, client_ref)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending', $17, $20)
+                          referral_partner, referral_code, syndicate, vehicle_year, status, referral_typed, client_ref, referral_partner_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending', $17, $20, $21)
       RETURNING id, full_name, phone, vehicle_type, status, created_at
     `, [
       full_name, phone, email || null, whatsapp || null, city || null, vehicle_type,
@@ -136,8 +143,9 @@ router.post('/', async (req, res) => {
       vehicle_make || null, vehicle_model || null, vehicle_color || null,
       oavct_number || null, expiry,
       preferred_zones || null, service,
-      referral_partner || null, typedCode,
-      syndicate || null, Number.isFinite(yearInt) ? yearInt : null, ref
+      partnerCode || null, typedCode,
+      syndicate || null, Number.isFinite(yearInt) ? yearInt : null, ref,
+      partnerCode ? new Date() : null
     ]);
 
     /* Only say it worked if a row actually came back.
@@ -881,7 +889,8 @@ router.post('/:id/location', async (req, res) => {
 router.get('/partners', async (req, res) => {
   try {
     const r = await pool.query(
-      `SELECT code, name, commission_pct FROM referral_partners
+      /* Dec 2026: no commission % in a public answer (Jeffery: "The 3% commission must remain private") */
+      `SELECT code, name FROM referral_partners
         WHERE is_active = true ORDER BY name`);
     res.json({ partners: r.rows });
   } catch (err) {
@@ -1262,6 +1271,7 @@ const CONSOLE_COLS = `d.id, d.full_name, d.phone, d.whatsapp, d.city, d.vehicle_
   d.referral_partner, d.referral_code, d.referral_typed, d.referral_attached, d.preferred_service,
   d.status, d.is_verified, d.rejection_reason, d.reviewed_by, d.reviewed_at, d.created_at, d.fix_docs, d.fix_note,
   d.welcome_status, d.welcome_channel, d.welcome_by, d.welcome_at, d.welcome_note, d.oavct_assist, d.oavct_assist_at,
+  d.vehicle_categories,
   (SELECT COUNT(*) FROM driver_documents dd WHERE dd.driver_id = d.id)::int AS doc_count,
   COALESCE((SELECT array_agg(dd.doc_type) FROM driver_documents dd WHERE dd.driver_id = d.id), '{}') AS doc_types`;
 /* 5 Nov 2026: Jennifer's OAVCT watch - approved drivers held (expired), expiring within 30 days, no date. */
@@ -1398,6 +1408,33 @@ router.post('/internal/console/:id/edit', internalKey, async (req, res) => {
     await logEvent(req.params.id, 'edit', 'console:' + who, changed);
     console.log('[CONSOLE] driver ' + req.params.id + ' edited by ' + who + ': ' + Object.keys(changed).join(','));
     res.json({ ok: true, changed });
+  } catch (e) { res.status(400).json({ error: 'edit_failed' }); }
+});
+/* ═══ APPROVED VEHICLE CATEGORIES (Dec 2026) ══════════════════════════════
+   Jeffery: "Drivers must be assigned approved vehicle categories" - by an
+   administrator, never by the driver. Moto / Machin / Premium / Blende.
+   A moto cannot be made Premium and a car cannot take moto rides: the list
+   must fit the vehicle he registered. Every change is logged with who. */
+router.post('/internal/console/:id/categories', internalKey, async (req, res) => {
+  const who = by(req);
+  if (!who) return res.status(400).json({ error: 'name_required' });
+  const cats = require('../services/categories');
+  const want = Array.isArray(req.body && req.body.categories) ? [...new Set(req.body.categories.map(String))] : null;
+  if (!want || !want.length || want.some(c => !cats.CATEGORIES.includes(c))) return res.status(400).json({ error: 'bad_categories' });
+  try {
+    const cur = await pool.query('SELECT id, vehicle_type, vehicle_categories FROM drivers WHERE id = $1', [req.params.id]);
+    if (!cur.rows.length) return res.status(404).json({ error: 'not_found' });
+    const isMoto = cats.driverCategories({ vehicle_type: cur.rows[0].vehicle_type })[0] === 'moto' &&
+                   cats.driverCategories({ vehicle_type: cur.rows[0].vehicle_type }).length === 1;
+    const isCar = cats.driverCategories({ vehicle_type: cur.rows[0].vehicle_type }).join() === 'car';
+    if (isMoto && want.some(c => c !== 'moto')) return res.status(400).json({ error: 'vehicle_mismatch' });
+    if (isCar && want.includes('moto')) return res.status(400).json({ error: 'vehicle_mismatch' });
+    const before = cats.driverCategories(cur.rows[0]);
+    const order = cats.CATEGORIES.filter(c => want.includes(c));
+    await pool.query('UPDATE drivers SET vehicle_categories = $2 WHERE id = $1', [req.params.id, order]);
+    await logEvent(req.params.id, 'categories', 'console:' + who, { before, after: order });
+    console.log('[CONSOLE] driver ' + req.params.id + ' categories ' + before.join('/') + ' -> ' + order.join('/') + ' by ' + who);
+    res.json({ ok: true, before, categories: order });
   } catch (e) { res.status(400).json({ error: 'edit_failed' }); }
 });
 /* A rejected driver back to PENDING for a fresh review (3 Nov 2026, Jeffery: keep

@@ -123,7 +123,9 @@ async function alertNewRide(ride) {
         AND COALESCE(d.preferred_service, 'both') <> 'delivery'
         AND COALESCE(d.is_test_account, false) = $1
         AND NOT ${require('./oavctWatch').heldSql('d')}
-        AND p.failures < 5`, [wantTest]);
+        /* only drivers APPROVED for this ride's category (a Premium ride never pages an ordinary car) */
+        AND $2 = ANY(${require('./categories').driverCatsSql('d')})
+        AND p.failures < 5`, [wantTest, require('./categories').rideCategory(ride)]);
   if (!subs.rows.length) return { sent: 0, reason: 'nobody_subscribed' };
 
   const body = [

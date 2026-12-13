@@ -107,8 +107,90 @@ const DEFAULT_CONFIG = {
   night_start: 22,
   night_end: 5,
   demand_threshold: 5,
-  max_surge_pct: 0.50
+  max_surge_pct: 0.50,
+
+  /* ═══ 4 Dec 2026 - Jeffery, OPTION A ═══════════════════════════════════
+     "prepare a 15% increase in Moto and Machin ride fares ... The 15%
+     increase applies to the ride fare only, not the fixed DASH contribution
+     ... The new rates are configurable through the admin dashboard."
+     ONE number, applied to the ride fare (base + distance, surge, minimum)
+     and to nothing else: extras, DASH and the commission rate are untouched.
+     0 = today's fares. It is switched on from the console, never by a deploy,
+     so turning it on or off is a recorded decision rather than a code change.
+     0.15 = +15%. */
+  ride_fare_adjust_pct: 0,
+  /* A/C on a car: +5% (client 2026-07-28). Applied ONCE, after the
+     adjustment, so it is 5% of the new fare - never 5% added twice. It
+     used to live only in the booking page, so the server could not check it. */
+  ac_surcharge: 0.05,
+  /* Fixed extras the page offers for a car (the extra PASSENGER fees are
+     above, with their DASH split). Not touched by the 15%. */
+  extra_stop_fee_car: 75,
+  luggage_fee_car: 100,
+  /* What the payment provider keeps, per method - used ONLY by the
+     sustainability report, never charged to anybody. 0 until Jeffery
+     confirms SolutionIP's real rate. */
+  gateway_fee_pct_moncash: 0,
+  gateway_fee_pct_natcash: 0,
+
+  /* ═══ RESTORED CATEGORIES (April 2026 MyPlopPlop, commit 703abd6) ═══════
+     April showed only a STARTING price: "Premium - Depi 500 HTG", "Blende -
+     Depi 1500 HTG". Those are kept as the minimum fares. April had no per-km
+     rate for them, so rather than invent one they use Machin's base and
+     per-km (both editable in the console). The 15% adjustment is for Moto and
+     Machin only, as Jeffery asked. */
+  base_fare_premium: 200,
+  price_per_km_premium: 60,
+  minimum_fare_premium: 500,
+  base_fare_blende: 200,
+  price_per_km_blende: 60,
+  minimum_fare_blende: 1500,
+  /* Blende stays OFF for public bookings until certification, driver checks,
+     insurance and security procedures are confirmed (Jeffery, 4 Dec). */
+  category_blende_public: 0,
+  category_premium_enabled: 1
 };
+
+/* Sane bounds for every editable number. A typo in the console ("150" for
+   a 15% adjustment, a negative base fare) is refused with the reason instead
+   of going live on every booking at once. [min, max] */
+const LIMITS = {
+  base_fare_moto: [0, 5000], base_fare_car: [0, 5000],
+  price_per_km_moto: [0, 1000], price_per_km_car: [0, 1000],
+  minimum_fare_moto: [0, 5000], minimum_fare_car: [0, 5000],
+  waiting_per_min_moto: [0, 200], waiting_per_min_car: [0, 200], waiting_free_min: [0, 60],
+  commission_rate: [0, 0.5],
+  dash_fee_rider: [0, 200], dash_fee_driver: [0, 200],
+  extra_passenger_fee_moto: [0, 1000], extra_passenger_fee_car: [0, 1000],
+  extra_passenger_max_moto: [0, 3], extra_passenger_max_car: [0, 6],
+  extra_passenger_dash: [0, 200], dash_msouwout_share: [0, 1],
+  road_factor: [1, 2], cancel_fee: [0, 2000], cancel_grace_sec: [0, 3600],
+  dynamic_pricing: [0, 1],
+  surge_peak_moto: [0, 1], surge_peak_car: [0, 1], surge_night_moto: [0, 1], surge_night_car: [0, 1],
+  surge_demand_moto: [0, 1], surge_demand_car: [0, 1], surge_rain_moto: [0, 1], surge_rain_car: [0, 1],
+  peak_morning_start: [0, 23], peak_morning_end: [0, 24], peak_evening_start: [0, 23], peak_evening_end: [0, 24],
+  night_start: [0, 23], night_end: [0, 24], demand_threshold: [1, 1000], max_surge_pct: [0, 1],
+  ride_fare_adjust_pct: [-0.5, 1], ac_surcharge: [0, 0.5],
+  extra_stop_fee_car: [0, 2000], luggage_fee_car: [0, 2000],
+  gateway_fee_pct_moncash: [0, 0.2], gateway_fee_pct_natcash: [0, 0.2],
+  base_fare_premium: [0, 10000], price_per_km_premium: [0, 2000], minimum_fare_premium: [0, 20000],
+  base_fare_blende: [0, 20000], price_per_km_blende: [0, 5000], minimum_fare_blende: [0, 50000],
+  category_blende_public: [0, 1], category_premium_enabled: [0, 1]
+};
+
+/* Check a set of changes against LIMITS. Returns { ok, clean, errors }. */
+function validateChanges(updates) {
+  const clean = {}, errors = [];
+  for (const key of Object.keys(updates || {})) {
+    if (!(key in DEFAULT_CONFIG)) continue;               // unknown keys are ignored, as before
+    const v = Number(updates[key]);
+    if (updates[key] === '' || updates[key] === null || !Number.isFinite(v)) { errors.push({ key, error: 'not_a_number' }); continue; }
+    const lim = LIMITS[key];
+    if (lim && (v < lim[0] || v > lim[1])) { errors.push({ key, error: 'out_of_range', min: lim[0], max: lim[1] }); continue; }
+    clean[key] = v;
+  }
+  return { ok: errors.length === 0, clean, errors };
+}
 
 let weatherCache = { rain: false, ts: 0 };
 const WEATHER_TTL = 10 * 60 * 1000;
@@ -147,7 +229,7 @@ async function getActiveRideCount() {
 // Returns the SINGLE highest applicable surge for a vehicle (never stacked).
 // { multiplier, pct, type, factors } — multiplier is 1 + pct.
 async function getDynamicSurge(config, rideType) {
-  const v = rideType === 'car' ? 'car' : 'moto';
+  const v = (rideType === 'moto' || !rideType) ? 'moto' : (['car', 'premium', 'blende'].includes(rideType) ? 'car' : 'moto');
   if (!config.dynamic_pricing) {
     return { multiplier: 1.0, pct: 0, type: null, factors: [] };
   }
@@ -212,15 +294,67 @@ async function getPricingConfig() {
   return DEFAULT_CONFIG;
 }
 
-async function savePricingConfig(config) {
-  const merged = { ...DEFAULT_CONFIG, ...config };
-  await pool.query(
-    `INSERT INTO service_config (key, value, updated_at)
-     VALUES ('pricing', $1, NOW())
-     ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
-    [JSON.stringify(merged)]
-  );
-  return merged;
+/* Save, and RECORD every value that changed - who, when, old, new.
+   Jeffery, 4 Dec: "make sure Jennifer can easily adjust rates without
+   developer assistance and that all changes are recorded."
+   The config row and its history rows are written in ONE transaction, so a
+   change can never go live without its record, nor be recorded without
+   going live. `by` is whoever the console says made it ('admin' for the
+   old admin page). */
+async function savePricingConfig(config, by, source) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const cur = await client.query(`SELECT value FROM service_config WHERE key = 'pricing' FOR UPDATE`);
+    const storedRaw = cur.rows.length ? cur.rows[0].value : null;
+    const stored = storedRaw ? (typeof storedRaw === 'string' ? JSON.parse(storedRaw) : storedRaw) : {};
+    const before = { ...DEFAULT_CONFIG, ...stored };
+    const merged = { ...DEFAULT_CONFIG, ...config };
+    await client.query(
+      `INSERT INTO service_config (key, value, updated_at)
+       VALUES ('pricing', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
+      [JSON.stringify(merged)]
+    );
+    for (const key of Object.keys(merged)) {
+      if (Number(before[key]) === Number(merged[key])) continue;
+      await client.query(
+        `INSERT INTO pricing_changes (field, old_value, new_value, changed_by, source)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [key, before[key] == null ? null : String(before[key]), String(merged[key]),
+         String(by || 'unknown').slice(0, 80), String(source || 'admin').slice(0, 30)]);
+    }
+    await client.query('COMMIT');
+    return merged;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/* 13 Dec 2026 - Jeffery's "OK DEPLOY": car minimum 500 HTG and Blende open to the public. Applied ONCE (marker row
+   'launch_2026_12_13' in service_config, inserted first so two instances can't both apply it), logged in
+   pricing_changes like a console change. After that the console owns these values. */
+async function applyLaunchSettings() {
+  try {
+    const m = await pool.query(`INSERT INTO service_config (key, value, updated_at) VALUES ('launch_2026_12_13', '"applied"', NOW())
+                                ON CONFLICT (key) DO NOTHING RETURNING key`);
+    if (!m.rows.length) return false;
+    const cur = await getPricingConfig();
+    await savePricingConfig({ ...cur, minimum_fare_car: 500, category_blende_public: 1 }, 'Jeffery (OK DEPLOY 13 Dec)', 'launch');
+    console.log('[PRICING] launch settings applied: car minimum 500, Blende public');
+    return true;
+  } catch (e) { console.error('[PRICING] launch settings failed:', e.message); return false; }
+}
+
+async function pricingHistory(limit) {
+  const r = await pool.query(
+    `SELECT id, field, old_value, new_value, changed_by, source, changed_at
+       FROM pricing_changes ORDER BY changed_at DESC, id DESC LIMIT $1`,
+    [Math.min(Math.max(Number(limit) || 100, 1), 500)]);
+  return r.rows;
 }
 
 function haversineDistance(lat1, lng1, lat2, lng2) {
@@ -238,17 +372,62 @@ function estimateDuration(distanceKm) {
   return Math.round((distanceKm / avgSpeedKmh) * 60);
 }
 
-// Fare = (base + distance×per_km) × surge, floored at the vehicle minimum.
-function calculatePrice(rideType, distanceKm, config, surgeMultiplier) {
-  const v = rideType === 'car' ? 'car' : 'moto';
-  const base = config[`base_fare_${v}`];
-  const perKm = config[`price_per_km_${v}`];
-  const min = config[`minimum_fare_${v}`];
+/* Fare = (base + distance×per_km) × surge, floored at the vehicle minimum,
+   then × (1 + ride_fare_adjust_pct), then × (1 + A/C) for a car with A/C.
+   ⚠️ The ORDER of these steps is copied exactly by the booking page
+   (index.html updateFare). Both must round the same number the same way,
+   or the server refuses a fare the passenger was shown. Change one, change
+   the other. */
+const FARE_CATS = ['moto', 'car', 'premium', 'blende'];
+function fareCat(rideType) { return FARE_CATS.includes(rideType) ? rideType : (rideType === 'car' ? 'car' : 'moto'); }
+function rawFare(rideType, distanceKm, config, surgeMultiplier, ac) {
+  const v = fareCat(rideType);
+  const base = Number(config[`base_fare_${v}`]);
+  const perKm = Number(config[`price_per_km_${v}`]);
+  const min = Number(config[`minimum_fare_${v}`]);
   const surge = surgeMultiplier || 1.0;
 
-  let price = (base + distanceKm * perKm) * surge;
+  let price = base + distanceKm * perKm;
+  price = price * surge;
   if (price < min) price = min;
-  return Math.round(price);
+  const adj = (v === 'moto' || v === 'car') ? (Number(config.ride_fare_adjust_pct) || 0) : 0;
+  if (adj) price = price * (1 + adj);
+  if (ac && v !== 'moto') price = price * (1 + (Number(config.ac_surcharge) || 0));
+  return price;
+}
+function calculatePrice(rideType, distanceKm, config, surgeMultiplier, ac) {
+  return Math.round(rawFare(rideType, distanceKm, config, surgeMultiplier, ac));
+}
+
+/* The distance exactly as the booking page measures it: straight line ×
+   road factor, one decimal, never under 0.5 km. Same expression as the page's
+   haversineKm (sin×sin, not **), so the two agree to the last digit. */
+function pageDistanceKm(aLat, aLng, bLat, bLng, config) {
+  const R = 6371, dLat = (bLat - aLat) * Math.PI / 180, dLng = (bLng - aLng) * Math.PI / 180;
+  const s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const km = R * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s)) * (Number(config.road_factor) || 1.3);
+  return Math.max(0.5, parseFloat(km.toFixed(1)));
+}
+
+/* THE WHOLE RIDE FARE, the way the passenger is charged for it:
+     fare (above, rounded) + extras + extra passengers, × 2 for a round trip.
+   DASH is NOT in here - it is added on top by the caller, unchanged.
+   opts: { rideType, km, surge, ac, extras: {extra_stop, luggage}, extraPax, trip } */
+function computeRideFare(config, opts) {
+  const o = opts || {};
+  const cat = fareCat(o.rideType);
+  const v = cat === 'moto' ? 'moto' : 'car';          // extras + extra passengers: a Premium is a car
+  const fare = calculatePrice(cat, Number(o.km) || 0, config, o.surge || 1.0, !!o.ac);
+  let extras = 0;
+  const ex = o.extras || {};
+  if (v === 'car' && ex.extra_stop) extras += Number(config.extra_stop_fee_car) || 0;
+  if (v === 'car' && ex.luggage) extras += Number(config.luggage_fee_car) || 0;
+  const pax = Math.max(0, Math.floor(Number(o.extraPax) || 0));
+  const paxFee = v === 'car' ? Number(config.extra_passenger_fee_car) || 0 : Number(config.extra_passenger_fee_moto) || 0;
+  extras += pax * paxFee;
+  const trip = o.trip === 2 ? 2 : 1;
+  return { fare, extras, trip, ride_fare: (fare + extras) * trip };
 }
 
 // MsouWout commission (20%) / driver gross (80%) of the fare.
@@ -361,10 +540,16 @@ function calculateExtraPassenger(config, vehicleType) {
            driver_fee: driver, max: max, vehicle: car ? 'car' : 'moto' };
 }
 
-module.exports = {
+module.exports = { applyLaunchSettings,
   calculateExtraPassenger,
   getPricingConfig,
   savePricingConfig,
+  pricingHistory,
+  validateChanges,
+  LIMITS,
+  rawFare,
+  pageDistanceKm,
+  computeRideFare,
   calculatePrice,
   calculateCommission,
   calculateMedicalFee,

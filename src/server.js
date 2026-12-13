@@ -71,6 +71,8 @@ app.use('/api/safety', safetyRouter);
 app.use('/api/logistics', logisticsRouter);
 app.use('/api/medical', medicalRouter);
 app.use('/api/payouts', payoutsRouter);
+/* Dec 2026: one partner system (car washes, media, influencers) + the sustainability report */
+app.use('/api/partners', require('./routes/partners'));
 app.use('/api/admin-account', adminAccountRouter);
 /* DASH's partner structures. Reading the list is public - the emergency
    page has to work for a passenger with no key - writing takes the admin
@@ -110,6 +112,7 @@ app.listen(PORT, () => {
   initDatabase()
     .then(() => {
       dbReady = true; console.log('Database initialized successfully.');
+      require('./services/pricing').applyLaunchSettings();      /* one-time, 13 Dec: car minimum 500 + Blende public */
       /* Only after the tables exist. The gateway never calls us back, so this
          is what turns a payment finished on the gateway's own page into a ride
          marked paid — including when the passenger closed the app to do it. */

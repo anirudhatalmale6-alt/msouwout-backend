@@ -281,7 +281,39 @@ router.post('/request', async (req, res) => {
       return res.status(400).json({ error: 'pickup, dropoff, ak customer_phone obligatwa' });
     }
 
-    const rideType = (ride_type === 'car' || ride_type === 'machin') ? 'car' : 'moto';
+    /* ═══ THE CATEGORY (restored Dec 2026, services/categories.js) ═══════
+       Moto · Machin · Premium · Blende. Nothing sent = a moto, as always; a
+       word the server does not know is REFUSED instead of quietly becoming a
+       moto - the fare and the vehicle would both be wrong. */
+    const cats = require('../services/categories');
+    const askedCat = (b.ride_category != null && b.ride_category !== '') ? b.ride_category : ride_type;
+    const rideCategory = (askedCat == null || askedCat === '') ? 'moto' : cats.parseRideCategory(askedCat);
+    if (!rideCategory) {
+      return res.status(400).json({ error: 'Kalite kous sa a pa egziste. / Unknown ride category.', code: 'unknown_category' });
+    }
+    const rideType = cats.vehicleClass(rideCategory);
+    {
+      const catCfg = await pricing.getPricingConfig();
+      /* Blende: OFF for public bookings until Jeffery activates it. */
+      if (rideCategory === 'blende' && !Number(catCfg.category_blende_public)) {
+        return res.status(403).json({ error: 'Blende (VIP) poko disponib. Se sou rezèvasyon sèlman, talè konsa. / Blende is not open for booking yet.', code: 'category_unavailable' });
+      }
+      if (rideCategory === 'premium') {
+        if (!Number(catCfg.category_premium_enabled)) {
+          return res.status(403).json({ error: 'Premium pa disponib kounye a. / Premium is not available right now.', code: 'category_unavailable' });
+        }
+        /* Only when an APPROVED Premium driver is online - otherwise she
+           would wait for a car that does not exist. */
+        const on = await pool.query(
+          `SELECT COUNT(*)::int AS n FROM drivers d
+            WHERE d.status = 'approved' AND d.is_online = true AND d.last_seen_at > NOW() - INTERVAL '5 minutes'
+              AND COALESCE(d.is_test_account, false) = $1
+              AND 'premium' = ANY(${cats.driverCatsSql('d')})`, [!!rideIsTest(b)]);
+        if (!on.rows[0].n) {
+          return res.status(409).json({ error: 'Pa gen chofè Premium disponib kounye a. Chwazi Machin oswa eseye pita. / No Premium driver is available right now.', code: 'no_category_driver' });
+        }
+      }
+    }
 
     // A place is either a point or a sentence. Only a "lat,lng" string or a {lat,lng}
     // object is a point; anything else is what the passenger actually typed, and it is
@@ -310,39 +342,75 @@ router.post('/request', async (req, res) => {
     const dropoffLat = to.lat,  dropoffLng = to.lng;
     const havePoints = [pickupLat, pickupLng, dropoffLat, dropoffLng].every(Number.isFinite);
 
-    // With two real points the server prices the ride. With written addresses it cannot
-    // measure the distance, so it trusts the figure the passenger was actually shown —
-    // quoting one price on the phone and storing another is worse than a rough estimate.
-    let estimate;
-    if (havePoints) {
-      estimate = await pricing.calculateRide(pickupLat, pickupLng, dropoffLat, dropoffLng, rideType);
-    } else {
-      const km = Number(b.distance_km);
-      const config = await pricing.getPricingConfig();
-      const distanceKm = Number.isFinite(km) && km > 0 ? km : 3;
-      estimate = {
-        distance_km: distanceKm,
-        duration_min: pricing.estimateDuration(distanceKm),
-        price: pricing.calculatePrice(rideType, distanceKm, config, 1.0)
-      };
-    }
-    /* 🛑 16 Oct 2026: the passenger's page sends the fare it showed (with
-       extras, A/C and surge on top), and that figure was taken as-is - so a
-       request with "price": 20 booked any trip for 20 HTG and left the driver
-       nothing. The page's fare is never below the plain base + distance fare
-       (same constants as the server), so anything under 80% of that, or under
-       the minimum fare, is refused rather than charged. */
-    const floorCfg = await pricing.getPricingConfig();
-    const minFare = Number(floorCfg['minimum_fare_' + rideType]) || 0;
-    const plainFare = havePoints ? pricing.calculatePrice(rideType, estimate.distance_km, floorCfg, 1.0) : minFare;
-    const priceFloor = Math.max(minFare, Math.floor(plainFare * 0.8));
-    const sentPrice = (price == null || price === '') ? 0 : Number(price);   // 0 / absent = the server prices it
-    if (sentPrice !== 0 && !(sentPrice >= priceFloor)) {
-      return res.status(409).json({ error: 'Pri a chanje. Rechaje paj la epi rekòmande. / The price changed - please reload and book again.', code: 'price_below_fare', min_price: priceFloor });
-    }
-    const finalPrice = Math.round(Number(price) > 0 ? Number(price) : estimate.price);
+    /* ═══ THE SERVER PRICES THE RIDE (Jeffery, 4 Dec: "All prices are
+       calculated and validated on the server") ═══════════════════════════
+       Until now the page computed the fare and the server only refused one
+       under 80% of base + distance: A/C, extras and surge were taken on trust
+       and nothing capped a price from above. Now the server computes the SAME
+       fare from the same inputs (pricing.computeRideFare - the page copies its
+       order of operations) and that is the price. The page's figure is only a
+       check that the passenger saw what she is being charged:
+         - it matches (±1 HTG for rounding)  -> booked at the server's fare
+         - it does not                       -> 409 price_changed with the
+           server's fare; the page shows it and she confirms again.
+       Surge is the server's own, current one. */
     const config = await pricing.getPricingConfig();
-    const commission = pricing.calculateCommission(finalPrice, config);
+    const trip = (b.tripType === 'round' || b.roundTrip === true) ? 2 : 1;
+    let distanceKm;
+    if (havePoints) {
+      distanceKm = pricing.pageDistanceKm(pickupLat, pickupLng, dropoffLat, dropoffLng, config);
+    } else {
+      /* Written addresses: the server cannot measure, so it takes the
+         distance the page measured (it sends both legs for a round trip),
+         bounded. The minimum fare still applies. */
+      const km = Number(b.distance_km) / trip;
+      distanceKm = Number.isFinite(km) && km > 0 ? Math.min(Math.max(km, 0.5), 200) : 3;
+      distanceKm = parseFloat(distanceKm.toFixed(1));
+    }
+    const surgeInfo = await pricing.getDynamicSurge(config, rideCategory);
+    const ac = rideType === 'car' && (b.acRequested === true || b.ac === true);
+    const exIn = (b.extras && typeof b.extras === 'object') ? b.extras : {};
+    const extrasSel = { extra_stop: rideType === 'car' && !!exIn.extra_stop,
+                        luggage: rideType === 'car' && !!exIn.luggage };
+    /* extra passengers the server will actually register (same filter as below) */
+    const paxCfg = pricing.calculateExtraPassenger(config, rideType);
+    const paxCount = paxCfg.configured && Array.isArray(b.extra_passengers)
+      ? Math.min(b.extra_passengers.filter(p => p && String(p.name || '').trim() &&
+          String(p.phone || '').replace(/\D/g, '').length >= 8).length, paxCfg.max)
+      : 0;
+    const priced = pricing.computeRideFare(config, { rideType: rideCategory, km: distanceKm, surge: surgeInfo.multiplier,
+                                                     ac, extras: extrasSel, extraPax: paxCount, trip });
+    const estimate = { distance_km: distanceKm * trip, duration_min: pricing.estimateDuration(distanceKm * trip),
+                       price: priced.ride_fare };
+
+    const sentPrice = (price == null || price === '') ? 0 : Number(price);   // 0 / absent = the server prices it
+    if (sentPrice !== 0) {
+      if (b.fare_v === 2) {
+        if (!(Math.abs(sentPrice - priced.ride_fare) <= 1)) {
+          return res.status(409).json({ error: 'Pri a chanje: ' + priced.ride_fare + ' HTG. Konfime ankò. / The price changed to ' + priced.ride_fare + ' HTG - please confirm again.',
+            code: 'price_changed', server_price: priced.ride_fare,
+            surge_pct: Math.round((surgeInfo.pct || 0) * 100), distance_km: distanceKm });
+        }
+      } else {
+        /* A page loaded BEFORE this version (no fare_v, no extras list) is
+           still bounded on both sides: at least the plain fare with no surge
+           and no extras, at most the fare with the highest surge and every
+           extra it could have ticked. Removable once old tabs are gone. */
+        const lo = pricing.computeRideFare(config, { rideType: rideCategory, km: distanceKm, surge: 1, ac: false, extras: {}, extraPax: 0, trip }).ride_fare;
+        const hi = pricing.computeRideFare(config, { rideType: rideCategory, km: distanceKm, surge: 1 + (Number(config.max_surge_pct) || 0), ac: rideType === 'car',
+          extras: { extra_stop: true, luggage: true }, extraPax: paxCfg.configured ? paxCfg.max : 0, trip }).ride_fare;
+        if (!(sentPrice >= Math.floor(lo * 0.99) && sentPrice <= Math.ceil(hi * 1.01))) {
+          return res.status(409).json({ error: 'Pri a chanje. Rechaje paj la epi rekòmande. / The price changed - please reload and book again.',
+            code: 'price_below_fare', min_price: lo, max_price: hi, server_price: priced.ride_fare });
+        }
+      }
+    }
+    /* The server's fare for a current page; for an old page its in-range figure. */
+    const finalPrice = Math.round(b.fare_v === 2 || sentPrice === 0 ? priced.ride_fare : sentPrice);
+    const commission = pricing.calculateCommission(finalPrice, config);   // adjusted below for a first-ride discount
+    const fareMeta = { ac, extras: extrasSel, extra_pax: paxCount, trip,
+                       surge_pct: Math.round((surgeInfo.pct || 0) * 10000) / 100,
+                       adjust_pct: Math.round((Number(config.ride_fare_adjust_pct) || 0) * 10000) / 100 };
 
     // DASH Protection & Medical Assistance — MANDATORY on every ride.
     // Flat 25 HTG pot (12.50 rider + 12.50 driver), split 20 to DASH fund / 5 to MsouWout.
@@ -456,7 +524,35 @@ router.post('/request', async (req, res) => {
     }
 
     // Rider pays the fare plus only their 12.50 DASH half.
-    const totalWithProtection = Math.round(finalPrice + med.rider_share);
+    /* ═══ PARTNER + FIRST-RIDE DISCOUNT (Dec 2026, services/partners.js) ═══
+       A code typed in the booking links a NEW number to its partner (first
+       partner wins). If that partner's discount is ON and this is the
+       number's first ride, 10% comes off the RIDE FARE - not DASH, not the
+       extras. MsouWout absorbs it: `price` and the driver's earning stay on
+       the full fare; only MsouWout's commission and what the passenger pays
+       go down. Taken atomically for THIS ride; a cancelled or refunded ride
+       gives it back. */
+    const partnersSvc = require('../services/partners');
+    const deviceId = String(b.device_id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || null;
+    let discountAmount = 0, discountPct = 0, discountPartner = null, passengerPartner = null, discountPartnerName = null;
+    try {
+      if (b.partner_code) await partnersSvc.claim(customer_phone, b.partner_code, { source: 'code', device: deviceId });
+      const link = await partnersSvc.linkFor(customer_phone);
+      if (link) passengerPartner = link.partner_code;
+      const rsv = await partnersSvc.reserveDiscount(customer_phone, deviceId, rideId);
+      if (rsv.pct > 0) {
+        discountPct = rsv.pct;
+        discountAmount = Math.round(priced.fare * priced.trip * rsv.pct / 100);
+        discountPartner = rsv.partner_code;
+        discountPartnerName = rsv.state && rsv.state.partner_name;
+        commission.platform_fee = Math.max(0, commission.platform_fee - discountAmount);
+      }
+    } catch (e) {
+      /* a partner problem must never lose a booking: she pays the normal fare */
+      console.error('[PARTNER] discount/link failed for ' + trackingCode + ': ' + e.message);
+      discountAmount = 0; discountPartner = null;
+    }
+    const totalWithProtection = Math.round(finalPrice - discountAmount + med.rider_share);
 
     /* Retry on a duplicate tracking code (Postgres 23505) rather than letting
        one collision become a lost passenger. Any other error still propagates. */
@@ -506,9 +602,12 @@ router.post('/request', async (req, res) => {
         is_delegated, orderer_name, orderer_phone, passenger_name, passenger_phone,
         pickup_address, dropoff_address, owner_token, client_request_id,
         is_test, scheduled_at,
+        ac_requested, fare_extras, surge_pct, fare_adjust_pct, ride_category,
+        discount_amount, discount_partner, passenger_partner,
         created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$34,
-               $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$35,NOW())`,
+               $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$35,
+               $36,$37,$38,$39,$40,$41,$42,$43,NOW())`,
       [rideId, customer_name || 'Kliyan', customer_phone, user_id || null,
        pickupLat, pickupLng, dropoffLat, dropoffLng,
        rideType, estimate.distance_km, estimate.duration_min, finalPrice,
@@ -523,7 +622,10 @@ router.post('/request', async (req, res) => {
           sends. A real customer cannot book a free ride. See
           services/testmode.js. */
        rideIsTest(req.body),
-       scheduledAt ? 'scheduled' : 'searching', scheduledAt]
+       scheduledAt ? 'scheduled' : 'searching', scheduledAt,
+       fareMeta.ac, JSON.stringify({ extras: fareMeta.extras, extra_pax: fareMeta.extra_pax, trip: fareMeta.trip }),
+       fareMeta.surge_pct, fareMeta.adjust_pct, rideCategory,
+       discountAmount, discountPartner, passengerPartner]
     );
     }
 
@@ -542,6 +644,7 @@ router.post('/request', async (req, res) => {
       distance_km: estimate.distance_km,
       duration_min: estimate.duration_min,
       price: finalPrice,
+      ride_category: rideCategory,
       platform_fee: commission.platform_fee,
       driver_earning: commission.driver_earning,
       payment_method: chosenMethod,
@@ -555,6 +658,11 @@ router.post('/request', async (req, res) => {
     response.msouwout_medical_fee = msouwoutMedicalFee;
     response.driver_dash_share = driverDashShare;
     response.total_with_protection = totalWithProtection;
+    if (discountAmount > 0) {
+      response.discount_amount = discountAmount;
+      response.discount_pct = discountPct;
+      response.discount_partner_name = discountPartnerName;
+    }
     /* So the confirmation screen can say who is covered and for how much,
        instead of the passenger having to trust that the 50 did something. */
     if (extraPax.length) {
@@ -602,7 +710,8 @@ router.post('/request', async (req, res) => {
       pickup_address: from.address, dropoff_address: to.address,
       /* 🚨 Without this, every test ride pushes "Nouvo kous" to every real
          driver in Haiti. See the note in services/driverAlerts.js. */
-      is_test: rideIsTest(req.body)
+      is_test: rideIsTest(req.body),
+      ride_type: rideType, ride_category: rideCategory
     }).catch(e => console.error('[ALERTS] could not notify drivers:', e.message));
 
     res.locals.sendOwnerToken = true;      // creating the ride: she must receive it
@@ -1088,6 +1197,33 @@ function normVehicle(v) {
   return null;
 }
 
+/* GET /api/rides/categories - what the booking screen may offer RIGHT NOW.
+   Premium only while an approved Premium driver is online; Blende shown as
+   "coming soon / on reservation" until it is opened to the public. Counts
+   only, never who. */
+router.get('/categories', async (req, res) => {
+  try {
+    const cats = require('../services/categories');
+    const cfg = await pricing.getPricingConfig();
+    const on = await pool.query(
+      `SELECT c AS cat, COUNT(*)::int AS n
+         FROM drivers d, unnest(${cats.driverCatsSql('d')}) AS c
+        WHERE d.status = 'approved' AND d.is_online = true AND d.last_seen_at > NOW() - INTERVAL '5 minutes'
+          AND COALESCE(d.is_test_account, false) = false
+        GROUP BY c`);
+    const online = {}; on.rows.forEach(r => { online[r.cat] = r.n; });
+    const list = cats.CATEGORIES.map(c => {
+      const bookable = c === 'blende' ? !!Number(cfg.category_blende_public)
+                     : c === 'premium' ? !!Number(cfg.category_premium_enabled) && (online.premium || 0) > 0
+                     : true;
+      return { key: c, label: cats.LABELS[c], min_fare: Math.round(Number(cfg['minimum_fare_' + c]) || 0),
+               ac: c !== 'moto', bookable,
+               status: bookable ? 'available' : (c === 'blende' ? 'coming_soon' : 'no_driver') };
+    });
+    res.json({ categories: list });
+  } catch (e) { console.error('categories', e.message); res.status(500).json({ error: 'Erè sèvè' }); }
+});
+
 router.get('/available', async (req, res) => {
   try {
     /* a free-tier instance can sleep through the minute timer: the drivers' own board check releases what is due */
@@ -1148,6 +1284,13 @@ router.get('/available', async (req, res) => {
     }
     params.push(boardIsTest);
     where += ` AND COALESCE(r.is_test,false) = $${params.length}`;
+    /* Dec 2026: a driver sees only the categories he is APPROVED for - a
+       Premium ride is not on an ordinary car's board (accepting is refused too). */
+    if (req.query.driver_id && /^[0-9a-f-]{36}$/i.test(String(req.query.driver_id))) {
+      const cats = require('../services/categories');
+      params.push(req.query.driver_id);
+      where += ` AND EXISTS (SELECT 1 FROM drivers dc WHERE dc.id = $${params.length} AND ${cats.rideCatSql('r')}::text = ANY(${cats.driverCatsSql('dc')}))`;
+    }
     if (Number.isFinite(askedMinutes) && askedMinutes > 0 && askedMinutes < 60) {
       where += ` AND r.created_at > NOW() - INTERVAL '${Math.floor(askedMinutes)} minutes'`;
     }
@@ -1193,7 +1336,7 @@ router.get('/available', async (req, res) => {
          (the driver gets the phone once HE has accepted, from /driver/:id/active). */
       `SELECT r.id, r.customer_name,
               r.pickup_address, r.dropoff_address, r.pickup_lat, r.pickup_lng,
-              r.dropoff_lat, r.dropoff_lng, r.ride_type, r.distance_km, r.duration_min,
+              r.dropoff_lat, r.dropoff_lng, r.ride_type, r.ride_category, r.ac_requested, r.distance_km, r.duration_min,
               r.price, r.driver_earning, r.total_with_protection, r.payment_method,
               r.created_at,
               ${distSelect}
@@ -1425,6 +1568,17 @@ router.patch('/:id/accept', async (req, res) => {
        registered for - KOUS, LIVREZON or TOUDE. LIVREZON only = no passengers. */
     if (driver.rows[0].preferred_service === 'delivery') {
       return res.status(403).json({ error: 'Ou apwouve pou LIVREZON sèlman, pa pou kous moun.' });
+    }
+    /* Dec 2026 - Jeffery: "the server must prevent drivers from accepting
+       bookings outside their approved category". Decided HERE, at the moment
+       of accepting, whatever the board showed. */
+    {
+      const cats = require('../services/categories');
+      if (!cats.mayDrive(driver.rows[0], ride.rows[0])) {
+        const want = cats.rideCategory(ride.rows[0]);
+        console.warn('[DISPATCH] refused: ' + driver.rows[0].phone + ' (' + cats.driverCategories(driver.rows[0]).join('/') + ') tried to accept ' + want + ' ride ' + ride.rows[0].tracking_code);
+        return res.status(403).json({ error: 'Kous sa a se pou ' + cats.LABELS[want] + '. Ou pa apwouve pou kategori sa a.', code: 'category_not_approved', category: want });
+      }
     }
 
     /* 🚨 28 Sep, Jeffery: "Do not allow +509 0000 0000 to receive or accept real

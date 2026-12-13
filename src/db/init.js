@@ -1185,6 +1185,75 @@ async function runMigrations(client) {
         );
       `);
 
+      /* ═══ 4-5 Dec 2026 - Jeffery: fares, categories, partners ═════════════════
+         Every column is ADDED with a default that reproduces today's behaviour,
+         so this migration changes nothing until the console turns something on. */
+      await client.query(`
+        -- Every pricing change: who, when, old, new ("all changes are recorded").
+        CREATE TABLE IF NOT EXISTS pricing_changes (
+          id BIGSERIAL PRIMARY KEY,
+          field VARCHAR(60) NOT NULL,
+          old_value VARCHAR(40),
+          new_value VARCHAR(40) NOT NULL,
+          changed_by VARCHAR(80) NOT NULL DEFAULT 'unknown',
+          source VARCHAR(30) NOT NULL DEFAULT 'admin',
+          changed_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_pricing_changes_at ON pricing_changes (changed_at DESC);
+
+        -- What the server priced, kept on the ride so a receipt or a report can show it.
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS ac_requested BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS fare_extras JSONB;
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS surge_pct NUMERIC(5,2);
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS fare_adjust_pct NUMERIC(5,2);
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS ride_category VARCHAR(20);
+        -- First-ride promotion: the fare before it, what was taken off, and whose code.
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS discount_amount INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS discount_partner VARCHAR(50);
+        ALTER TABLE ride_requests ADD COLUMN IF NOT EXISTS passenger_partner VARCHAR(50);
+
+        -- Vehicle categories a driver is APPROVED for (admin sets it; NULL = by vehicle type).
+        ALTER TABLE drivers ADD COLUMN IF NOT EXISTS vehicle_categories TEXT[];
+        ALTER TABLE drivers ADD COLUMN IF NOT EXISTS referral_partner_at TIMESTAMP WITH TIME ZONE;
+
+        -- ONE partner system for every kind of business (car wash, radio, TV, podcast,
+        -- digital media, influencer, other). Existing partners keep attribution_months
+        -- NULL = no time limit, exactly as they were agreed.
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS partner_type VARCHAR(30) NOT NULL DEFAULT 'business';
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS discount_pct NUMERIC(5,2) NOT NULL DEFAULT 0;
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS attribution_months INTEGER;
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS payout_phone VARCHAR(50);
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS dashboard_token VARCHAR(64);
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS created_by VARCHAR(80);
+        ALTER TABLE referral_partners ADD COLUMN IF NOT EXISTS notes VARCHAR(300);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_partner_dash_token ON referral_partners (dashboard_token) WHERE dashboard_token IS NOT NULL;
+
+        -- A PASSENGER linked to a partner, by phone number (so it survives installing the
+        -- app). First partner wins; the row is never re-pointed.
+        CREATE TABLE IF NOT EXISTS passenger_referrals (
+          phone VARCHAR(50) PRIMARY KEY,
+          partner_code VARCHAR(50) NOT NULL,
+          source VARCHAR(20) NOT NULL DEFAULT 'qr',
+          device_id VARCHAR(64),
+          discount_pct NUMERIC(5,2) NOT NULL DEFAULT 0,
+          discount_ride_id UUID,
+          discount_used_at TIMESTAMP WITH TIME ZONE,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          expires_at TIMESTAMP WITH TIME ZONE
+        );
+        CREATE INDEX IF NOT EXISTS idx_passenger_ref_partner ON passenger_referrals (partner_code);
+        -- One first-ride discount per DEVICE as well as per number.
+        CREATE TABLE IF NOT EXISTS promo_devices (
+          device_id VARCHAR(64) PRIMARY KEY,
+          phone VARCHAR(50) NOT NULL,
+          ride_id UUID,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+
+        -- A partner commission to the 2nd decimal ("calculated exactly, not rounded per ride").
+        ALTER TABLE ride_earnings ADD COLUMN IF NOT EXISTS amount_exact NUMERIC(12,2);
+      `);
+
       console.log('Migrations applied (incl. logistics, DASH settlements, referral partners, driver onboarding v2, DASH clinics).');
 }
 

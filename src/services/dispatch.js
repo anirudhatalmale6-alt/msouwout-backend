@@ -347,13 +347,14 @@ async function releaseScheduled(limit = 100) {
            AND scheduled_at <= NOW() + make_interval(mins => $1)
          ORDER BY scheduled_at
          LIMIT $3)
-      RETURNING id, tracking_code, price, pickup_address, dropoff_address, is_test, scheduled_at`,
+      RETURNING id, tracking_code, price, pickup_address, dropoff_address, is_test, scheduled_at, ride_type, ride_category`,
     [RELEASE_BEFORE_MIN, EXPIRE_AFTER_MIN, limit]);
   for (const r of q.rows) {
     console.log('[SCHEDULE] ' + r.tracking_code + ' released to drivers (booked for ' + new Date(r.scheduled_at).toISOString() + ')');
     try {
       require('./driverAlerts').alertNewRide({ id: r.id, tracking_code: r.tracking_code, price: r.price,
-        pickup_address: r.pickup_address, dropoff_address: r.dropoff_address, is_test: r.is_test })
+        pickup_address: r.pickup_address, dropoff_address: r.dropoff_address, is_test: r.is_test,
+        ride_type: r.ride_type, ride_category: r.ride_category })
         .catch(e => console.error('[SCHEDULE] alert failed:', e.message));
     } catch (e) { console.error('[SCHEDULE] alerts unavailable:', e.message); }
   }

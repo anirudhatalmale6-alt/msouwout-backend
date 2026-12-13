@@ -229,7 +229,7 @@ async function createBatch({ recipient_type = 'driver', recipient_id, note = nul
       driver = d.rows[0] || null;
     } else if (recipient_type === 'referral') {
       const pr = await client.query(
-        `SELECT code, name, contact_phone FROM referral_partners WHERE code = $1`,
+        `SELECT code, name, contact_phone, payout_phone FROM referral_partners WHERE code = $1`,
         [String(recipient_id)]);
       if (!pr.rows.length) {
         await client.query('ROLLBACK');
@@ -240,7 +240,7 @@ async function createBatch({ recipient_type = 'driver', recipient_id, note = nul
          shown as the MonCash destination when there is one; otherwise the
          payout says plainly that the details are missing, and approving it
          is a decision for a person, not something this code assumes. */
-      driver = { full_name: p.name, phone: p.contact_phone, payout_method: 'moncash' };
+      driver = { full_name: p.name, phone: p.payout_phone || p.contact_phone, payout_method: 'moncash' };
     }
 
     const held = await client.query(
@@ -255,16 +255,22 @@ async function createBatch({ recipient_type = 'driver', recipient_id, note = nul
     }
 
     /* Only rows that are owed, unpaid and not already in a payout. */
+    /* Dec 2026: a partner is owed for the drivers AND the passengers it brought
+       (recipient_type referral + referral_passenger), paid in one payout. */
+    const kinds = recipient_type === 'referral' ? ['referral', 'referral_passenger'] : [recipient_type];
     const owed = await client.query(
-      `SELECT id, amount FROM ride_earnings
-        WHERE recipient_type = $1 AND recipient_id = $2
+      `SELECT id, amount, amount_exact FROM ride_earnings
+        WHERE recipient_type = ANY($1::text[]) AND recipient_id = $2
           AND status = 'pending' AND payout_id IS NULL
-        FOR UPDATE`, [recipient_type, String(recipient_id)]);
+        FOR UPDATE`, [kinds, String(recipient_id)]);
     if (!owed.rows.length) {
       await client.query('ROLLBACK');
       return { error: 'Nothing is owed to that recipient right now.', code: 400 };
     }
-    const total = owed.rows.reduce((a, r) => a + Number(r.amount || 0), 0);
+    /* A partner's commissions are kept to the cent; the payout rounds the SUM once. */
+    const total = recipient_type === 'referral'
+      ? Math.round(owed.rows.reduce((a, r) => a + Number(r.amount_exact != null ? r.amount_exact : r.amount || 0), 0))
+      : owed.rows.reduce((a, r) => a + Number(r.amount || 0), 0);
 
     const method = (driver && driver.payout_method) || 'moncash';
     const destination = describeDestination(driver);
