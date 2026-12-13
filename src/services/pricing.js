@@ -334,19 +334,25 @@ async function savePricingConfig(config, by, source) {
   }
 }
 
-/* 13 Dec 2026 - Jeffery's "OK DEPLOY": car minimum 500 HTG and Blende open to the public. Applied ONCE (marker row
-   'launch_2026_12_13' in service_config, inserted first so two instances can't both apply it), logged in
-   pricing_changes like a console change. After that the console owns these values. */
+/* One-time settings Jeffery asked for, each applied ONCE (its marker row in service_config is inserted first, so two
+   instances can't both apply it) and logged in pricing_changes like a console change. After that the console owns them. */
+const LAUNCH_STEPS = [
+  { key: 'launch_2026_12_13', by: 'Jeffery (OK DEPLOY 13 Dec)', changes: { minimum_fare_car: 500, category_blende_public: 1 } },
+  { key: 'launch_2026_12_13b', by: 'Jeffery (13 Dec: Premium 1500, Blende 5000)', changes: { minimum_fare_premium: 1500, minimum_fare_blende: 5000 } }
+];
 async function applyLaunchSettings() {
-  try {
-    const m = await pool.query(`INSERT INTO service_config (key, value, updated_at) VALUES ('launch_2026_12_13', '"applied"', NOW())
-                                ON CONFLICT (key) DO NOTHING RETURNING key`);
-    if (!m.rows.length) return false;
-    const cur = await getPricingConfig();
-    await savePricingConfig({ ...cur, minimum_fare_car: 500, category_blende_public: 1 }, 'Jeffery (OK DEPLOY 13 Dec)', 'launch');
-    console.log('[PRICING] launch settings applied: car minimum 500, Blende public');
-    return true;
-  } catch (e) { console.error('[PRICING] launch settings failed:', e.message); return false; }
+  let n = 0;
+  for (const st of LAUNCH_STEPS) {
+    try {
+      const m = await pool.query(`INSERT INTO service_config (key, value, updated_at) VALUES ($1, '"applied"', NOW())
+                                  ON CONFLICT (key) DO NOTHING RETURNING key`, [st.key]);
+      if (!m.rows.length) continue;
+      const cur = await getPricingConfig();
+      await savePricingConfig({ ...cur, ...st.changes }, st.by, 'launch');
+      console.log('[PRICING] launch step ' + st.key + ' applied: ' + JSON.stringify(st.changes)); n++;
+    } catch (e) { console.error('[PRICING] launch step ' + st.key + ' failed:', e.message); }
+  }
+  return n;
 }
 
 async function pricingHistory(limit) {
