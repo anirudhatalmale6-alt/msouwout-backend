@@ -298,8 +298,8 @@ router.post('/request', async (req, res) => {
       if (rideCategory === 'blende' && !Number(catCfg.category_blende_public)) {
         return res.status(403).json({ error: 'Blende (VIP) poko disponib. Se sou rezèvasyon sèlman, talè konsa. / Blende is not open for booking yet.', code: 'category_unavailable' });
       }
-      if (rideCategory === 'premium') {
-        if (!Number(catCfg.category_premium_enabled)) {
+      if (rideCategory === 'premium' || rideCategory === 'blende') {
+        if (rideCategory === 'premium' && !Number(catCfg.category_premium_enabled)) {
           return res.status(403).json({ error: 'Premium pa disponib kounye a. / Premium is not available right now.', code: 'category_unavailable' });
         }
         /* Only when an APPROVED Premium driver is online - otherwise she
@@ -308,9 +308,12 @@ router.post('/request', async (req, res) => {
           `SELECT COUNT(*)::int AS n FROM drivers d
             WHERE d.status = 'approved' AND d.is_online = true AND d.last_seen_at > NOW() - INTERVAL '5 minutes'
               AND COALESCE(d.is_test_account, false) = $1
-              AND 'premium' = ANY(${cats.driverCatsSql('d')})`, [!!rideIsTest(b)]);
+              AND $2 = ANY(${cats.driverCatsSql('d')})`, [!!rideIsTest(b), rideCategory]);
+        /* 13 Dec: Blende too - open to the public, but only bookable while an APPROVED Blende driver is online */
         if (!on.rows[0].n) {
-          return res.status(409).json({ error: 'Pa gen chofè Premium disponib kounye a. Chwazi Machin oswa eseye pita. / No Premium driver is available right now.', code: 'no_category_driver' });
+          return res.status(409).json({ error: rideCategory === 'blende'
+            ? 'Pa gen chofè Blende disponib kounye a. Kontakte nou pou yon rezèvasyon. / No Blende driver is available right now.'
+            : 'Pa gen chofè Premium disponib kounye a. Chwazi Machin oswa eseye pita. / No Premium driver is available right now.', code: 'no_category_driver' });
         }
       }
     }
@@ -1213,12 +1216,11 @@ router.get('/categories', async (req, res) => {
         GROUP BY c`);
     const online = {}; on.rows.forEach(r => { online[r.cat] = r.n; });
     const list = cats.CATEGORIES.map(c => {
-      const bookable = c === 'blende' ? !!Number(cfg.category_blende_public)
-                     : c === 'premium' ? !!Number(cfg.category_premium_enabled) && (online.premium || 0) > 0
-                     : true;
+      const open = c === 'blende' ? !!Number(cfg.category_blende_public) : c === 'premium' ? !!Number(cfg.category_premium_enabled) : true;
+      const bookable = open && (c === 'moto' || c === 'car' || (online[c] || 0) > 0);
       return { key: c, label: cats.LABELS[c], min_fare: Math.round(Number(cfg['minimum_fare_' + c]) || 0),
                ac: c !== 'moto', bookable,
-               status: bookable ? 'available' : (c === 'blende' ? 'coming_soon' : 'no_driver') };
+               status: bookable ? 'available' : (!open && c === 'blende' ? 'coming_soon' : 'no_driver') };
     });
     res.json({ categories: list });
   } catch (e) { console.error('categories', e.message); res.status(500).json({ error: 'Erè sèvè' }); }
