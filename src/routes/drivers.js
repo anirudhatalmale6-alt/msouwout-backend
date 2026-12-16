@@ -678,6 +678,24 @@ router.post('/login', async (req, res) => {
     }
     const mustEnroll = gate.outcome === 'enroll';
 
+    /* 16 Dec 2026 (Jeffery: a driver could not go online in the app but could on the website). Apps older than
+       1.1.5 carry their OWN copy of the pages (July) - no "go online" button, and no way for us to change them.
+       They are recognised by where they call from: their bundled pages run at https://localhost (Android) or
+       capacitor://localhost (iOS); the website and app 1.1.5+ run at https://msouwout.com. For those old apps the
+       name shown on his screen carries the update notice (that page prints the name and nothing else we control -
+       it is display only, never saved back), and the date is recorded so Jennifer's console lists who must update.
+       App 1.1.5+ says which version it is (X-MsouWout-App: "1.1.5 (10)"). */
+    try {
+      const org = String(req.headers.origin || '');
+      const appHdr = String(req.headers['x-msouwout-app'] || '').replace(/[^0-9a-zA-Z .()_-]/g, '').slice(0, 24);
+      if (/^(https:\/\/localhost|capacitor:\/\/localhost|ionic:\/\/localhost)$/i.test(org)) {
+        driver.full_name = (driver.full_name || '') + ' ⚠️ METE APP MSOUWOUT LA AJOU (Play Store)';
+        pool.query('UPDATE drivers SET app_outdated_at = NOW(), app_seen_at = NOW() WHERE id = $1', [driver.id]).catch(() => {});
+      } else if (appHdr) {
+        pool.query('UPDATE drivers SET app_version = $2, app_seen_at = NOW(), app_outdated_at = NULL WHERE id = $1', [driver.id, appHdr]).catch(() => {});
+      }
+    } catch (e) { /* never block a sign-in for this */ }
+
     /* ⛔ Never send the hash to a browser. */
     delete driver.pin_hash;
     delete driver.pin_attempts;
@@ -1271,7 +1289,7 @@ const CONSOLE_COLS = `d.id, d.full_name, d.phone, d.whatsapp, d.city, d.vehicle_
   d.referral_partner, d.referral_code, d.referral_typed, d.referral_attached, d.preferred_service,
   d.status, d.is_verified, d.rejection_reason, d.reviewed_by, d.reviewed_at, d.created_at, d.fix_docs, d.fix_note,
   d.welcome_status, d.welcome_channel, d.welcome_by, d.welcome_at, d.welcome_note, d.oavct_assist, d.oavct_assist_at,
-  d.vehicle_categories,
+  d.vehicle_categories, d.app_outdated_at, d.app_version, d.app_seen_at,
   (SELECT COUNT(*) FROM driver_documents dd WHERE dd.driver_id = d.id)::int AS doc_count,
   COALESCE((SELECT array_agg(dd.doc_type) FROM driver_documents dd WHERE dd.driver_id = d.id), '{}') AS doc_types`;
 /* 5 Nov 2026: Jennifer's OAVCT watch - approved drivers held (expired), expiring within 30 days, no date. */

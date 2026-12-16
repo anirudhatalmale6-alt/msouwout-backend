@@ -1252,6 +1252,11 @@ async function runMigrations(client) {
 
         -- A partner commission to the 2nd decimal ("calculated exactly, not rounded per ride").
         ALTER TABLE ride_earnings ADD COLUMN IF NOT EXISTS amount_exact NUMERIC(12,2);
+
+        -- 16 Dec 2026 (Jeffery): which app each driver signs in with, so outdated phones can be found and updated.
+        ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_outdated_at TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_version VARCHAR(24);
+        ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_seen_at TIMESTAMP WITH TIME ZONE;
       `);
 
       console.log('Migrations applied (incl. logistics, DASH settlements, referral partners, driver onboarding v2, DASH clinics).');
