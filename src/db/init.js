@@ -1257,6 +1257,17 @@ async function runMigrations(client) {
         ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_outdated_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_version VARCHAR(24);
         ALTER TABLE drivers ADD COLUMN IF NOT EXISTS app_seen_at TIMESTAMP WITH TIME ZONE;
+
+        -- 19 Dec 2026: shared address lookups (routes/geo.js) - the same text gives the same point on every device.
+        CREATE TABLE IF NOT EXISTS geo_points (
+          q_norm VARCHAR(160) PRIMARY KEY,
+          lat DOUBLE PRECISION NOT NULL,
+          lng DOUBLE PRECISION NOT NULL,
+          label VARCHAR(200),
+          source VARCHAR(20),
+          hits INTEGER DEFAULT 0,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
       `);
 
       console.log('Migrations applied (incl. logistics, DASH settlements, referral partners, driver onboarding v2, DASH clinics).');

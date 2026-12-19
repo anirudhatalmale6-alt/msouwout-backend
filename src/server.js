@@ -66,6 +66,7 @@ app.use('/api/businesses', businessesRouter);
 app.use('/api/payments', paymentsRouter);
 app.use('/api/rides', ridesRouter);
 app.use('/api/pricing', pricingRouter);
+app.use('/api/geo', require('./routes/geo'));   /* 19 Dec: one point per address text for every device */
 app.use('/api/messages', messagesRouter);
 app.use('/api/safety', safetyRouter);
 app.use('/api/logistics', logisticsRouter);
