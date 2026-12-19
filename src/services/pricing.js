@@ -338,7 +338,9 @@ async function savePricingConfig(config, by, source) {
    instances can't both apply it) and logged in pricing_changes like a console change. After that the console owns them. */
 const LAUNCH_STEPS = [
   { key: 'launch_2026_12_13', by: 'Jeffery (OK DEPLOY 13 Dec)', changes: { minimum_fare_car: 500, category_blende_public: 1 } },
-  { key: 'launch_2026_12_13b', by: 'Jeffery (13 Dec: Premium 1500, Blende 5000)', changes: { minimum_fare_premium: 1500, minimum_fare_blende: 5000 } }
+  { key: 'launch_2026_12_13b', by: 'Jeffery (13 Dec: Premium 1500, Blende 5000)', changes: { minimum_fare_premium: 1500, minimum_fare_blende: 5000 } },
+  /* 19 Dec: 45 real rides measured - real roads = 1.58x the straight line (median), the app counted 1.30x */
+  { key: 'launch_2026_12_19_road', by: 'Jeffery (19 Dec: YES 1.55 road factor)', changes: { road_factor: 1.55 } }
 ];
 async function applyLaunchSettings() {
   let n = 0;
